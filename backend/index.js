@@ -68,20 +68,45 @@ const upload = multer({
 // Without this, a brand-new user's first page could load before the frontend's
 // /api/users/create call finished, get "User not found" and stay stuck on a skeleton.
 const knownUsers = new Set();
+
+// Usernames are unique in the DB (unique index "username_1"). Google sign-ups get their first
+// name as username, so two people called "Khushi" collide: the insert failed with a duplicate-key
+// error that was swallowed, the user never got a record, and their profile (and adding them as a
+// friend) showed "User not found". Now a taken name gets a short number appended instead.
+const isDupKey = (err, field) => err?.code === 11000 && (!field || Object.keys(err.keyPattern || err.keyValue || {}).includes(field));
+const cleanUsername = (name) => (typeof name === 'string' ? name.trim().replace(/\s+/g, '_').slice(0, 24) : '');
+
+async function createUserRecord(clerkId, { username, email, profilePicture } = {}) {
+  const base = cleanUsername(username) || cleanUsername(email?.split('@')[0]) || `user_${clerkId.slice(-6)}`;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const name = attempt === 0 ? base : `${base}_${Math.floor(1000 + Math.random() * 9000)}`;
+    try {
+      await User.updateOne(
+        { clerkId },
+        { $setOnInsert: { clerkId, username: name, email, ...(profilePicture && { profilePicture }) } },
+        { upsert: true }
+      );
+      break;
+    } catch (err) {
+      if (isDupKey(err, 'username')) continue; // name taken by someone else: try another
+      if (!isDupKey(err)) throw err; // a duplicate clerkId means it was created concurrently: fine
+      break;
+    }
+  }
+  const user = await User.findOne({ clerkId });
+  if (!user) throw new Error(`Could not create a user record for ${clerkId}`);
+  return user;
+}
+
 async function ensureUserRecord(clerkId) {
   if (await User.exists({ clerkId })) return;
   const cu = await clerkClient.users.getUser(clerkId);
   const email = cu.primaryEmailAddress?.emailAddress || cu.emailAddresses?.[0]?.emailAddress;
-  const username = cu.username || cu.firstName || email?.split('@')[0] || `user_${clerkId.slice(-6)}`;
-  try {
-    await User.updateOne(
-      { clerkId },
-      { $setOnInsert: { clerkId, username, email, ...(cu.hasImage && cu.imageUrl && { profilePicture: cu.imageUrl }) } },
-      { upsert: true }
-    );
-  } catch (err) {
-    if (err?.code !== 11000) throw err; // created concurrently by /api/users/create: fine
-  }
+  await createUserRecord(clerkId, {
+    username: cu.username || cu.firstName,
+    email,
+    profilePicture: cu.hasImage ? cu.imageUrl : undefined,
+  });
 }
 app.use(async (req, _res, next) => {
   const clerkId = getAuth(req)?.userId;
@@ -184,21 +209,15 @@ app.post('/api/users/create', requireAuth(), async (req, res) => {
   try {
     const { userId: clerkId } = getAuth(req);
     const { username, email, profilePicture } = req.body || {};
-    let user = await User.findOne({ clerkId });
+    const existing = await User.findOne({ clerkId });
+    if (existing) return res.status(200).json(existing);
 
-    if (user) {
-      return res.status(200).json(user);
-    }
-
-    const fallbackName = email?.split('@')[0] || `user_${clerkId.slice(-6)}`;
-    user = new User({
-      clerkId,
-      username: (typeof username === 'string' && username.trim()) || fallbackName,
-      email,
-      ...(profilePicture && { profilePicture })
+    const user = await createUserRecord(clerkId, {
+      username,
+      email: typeof email === 'string' ? email : undefined,
+      profilePicture: typeof profilePicture === 'string' ? profilePicture : undefined,
     });
-    
-    await user.save();
+    knownUsers.add(clerkId);
     console.log("✅ New user created");
     res.status(201).json(user);
   } catch (err) {
@@ -305,6 +324,7 @@ app.put('/update', requireAuth(), profileUpload, async (req, res) => {
     if (!updatedUser) return res.status(404).json({ error: "User not found" });
     res.json({ message: "Profile updated", user: updatedUser });
   } catch (err) {
+    if (isDupKey(err, 'username')) return res.status(409).json({ error: 'That username is taken. Try another one.' });
     console.error("❌ Profile update failed:", err);
     res.status(500).json({ error: "Internal server error" });
   }

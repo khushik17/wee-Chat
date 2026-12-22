@@ -11,7 +11,7 @@ mongoose.connect(process.env.MONGO_URL)
 // ✅ User Schema - Keep clerkId as primary identifier
 const userSchema = new mongoose.Schema({
     clerkId: { type: String, required: true, unique: true, index: true },
-    username: { type: String, required: true },
+    username: { type: String, required: true, unique: true }, // the live DB already has a unique index on it
     email: String,
     bio: String,
     profilePicture: String,
