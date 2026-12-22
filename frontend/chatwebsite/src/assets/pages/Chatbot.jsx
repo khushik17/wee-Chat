@@ -1,274 +1,200 @@
-import React, { useState, useEffect, useRef } from "react";
-import axios from "axios";
-import { useNavigate } from "react-router-dom";
-import { useAuth } from "@clerk/clerk-react";
-import { ArrowLeft, Send, Bot, User, Loader } from "lucide-react";
-import "../styles/Ai.css";
-import API_URL from "../../config/api";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useUser } from "@clerk/clerk-react";
+import { ArrowLeft, Bot, Send, Trash2, Sparkles, Copy } from "lucide-react";
+import { useApi } from "../../lib/useApi";
+import { toast } from "../../lib/toast";
+import { formatTime } from "../../lib/format";
 
-export default function ChatbotPage({ isDarkMode }) {
-  return <Chatbot isDarkMode={isDarkMode} />;
+const SUGGESTIONS = [
+  "Write a funny caption for a cat photo",
+  "Give me a comeback for 'you're always late'",
+  "Explain the 'Distracted Boyfriend' meme",
+  "Roast my Monday in one line",
+];
+
+// Minimal formatting for AI replies: paragraphs, bullet lines, **bold** and `code`.
+function renderInline(text) {
+  return text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map((part, i) => {
+    if (part.startsWith("**") && part.endsWith("**")) return <strong key={i}>{part.slice(2, -2)}</strong>;
+    if (part.startsWith("`") && part.endsWith("`")) return <code key={i}>{part.slice(1, -1)}</code>;
+    return part;
+  });
 }
 
-function Chatbot({ isDarkMode }) {
-  const [message, setMessage] = useState("");
-  const [chatHistory, setChatHistory] = useState([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const navigate = useNavigate();
-  const messagesEndRef = useRef(null);
-  const inputRef = useRef(null);
-  const { getToken } = useAuth();
-
-  const CHAT_STORAGE_KEY = "chatbotMessages";
-
-  useEffect(() => {
-    const savedHistory = localStorage.getItem(CHAT_STORAGE_KEY);
-    if (savedHistory) {
-      try {
-        setChatHistory(JSON.parse(savedHistory));
-      } catch (error) {
-        console.error("Error loading chat history:", error);
-        localStorage.removeItem(CHAT_STORAGE_KEY);
-      }
-    }
-
-    inputRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chatHistory, isLoading]);
-
-  useEffect(() => {
-    if (chatHistory.length > 0) {
-      localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(chatHistory));
-    }
-  }, [chatHistory]);
-
-  const handleChat = async (e) => {
-    e.preventDefault();
-    if (!message.trim() || isLoading) return;
-
-    const userMsg = { role: "user", content: message, timestamp: new Date() };
-    setChatHistory((prev) => [...prev, userMsg]);
-    setMessage("");
-    setIsLoading(true);
-
-    try {
-      const token = await getToken();
-      
-      if (!token) {
-        throw new Error("Authentication token not found. Please login again.");
-      }
-
-      const res = await axios.post(
-        `${API_URL}/chat`,
-        { message: userMsg.content },
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-          },
-        }
+function RichText({ text }) {
+  const lines = String(text).split("\n");
+  return lines.map((line, i) => {
+    const bullet = line.match(/^\s*([-*•]|\d+\.)\s+(.*)/);
+    if (bullet) {
+      return (
+        <div key={i} className="ai-bullet">
+          <span>{/\d/.test(bullet[1]) ? bullet[1] : "•"}</span>
+          <span>{renderInline(bullet[2])}</span>
+        </div>
       );
+    }
+    if (!line.trim()) return <div key={i} className="ai-gap" />;
+    return <p key={i}>{renderInline(line.replace(/^#+\s*/, ""))}</p>;
+  });
+}
 
-      const botMsg = {
-        role: "ai",
-        content: res.data.reply || "No response received",
-        timestamp: new Date(),
-      };
-      setChatHistory((prev) => [...prev, botMsg]);
-    } catch (error) {
-      console.error("Chat error:", error?.response?.data || error.message);
-      
-      let errorMessage = "Error occurred.";
-      
-      if (error.response) {
-        errorMessage = error.response.data?.error || `Server error: ${error.response.status}`;
-      } else if (error.message.includes("Authentication")) {
-        errorMessage = "Please login again to continue chatting.";
-      } else if (error.message.includes("Network")) {
-        errorMessage = "Network error. Please check your connection.";
-      }
-      
-      setChatHistory((prev) => [
-        ...prev,
-        { role: "ai", content: errorMessage, timestamp: new Date() },
-      ]);
+export default function Chatbot({ onBack }) {
+  const api = useApi();
+  const { user } = useUser();
+  const storageKey = `wee-ai-${user?.id || "anon"}`;
+
+  const [history, setHistory] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem(storageKey)) || [];
+    } catch {
+      return [];
+    }
+  });
+  const [text, setText] = useState("");
+  const [thinking, setThinking] = useState(false);
+  const endRef = useRef(null);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    localStorage.setItem(storageKey, JSON.stringify(history.slice(-60)));
+  }, [history, storageKey]);
+
+  useLayoutEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [history.length, thinking]);
+
+  useEffect(() => inputRef.current?.focus(), []);
+
+  const ask = async (value) => {
+    const content = (value ?? text).trim();
+    if (!content || thinking) return;
+    setHistory((h) => [...h, { role: "user", content, at: Date.now() }]);
+    setText("");
+    setThinking(true);
+    try {
+      const res = await api.post("/chat", { message: content });
+      setHistory((h) => [...h, { role: "ai", content: res.data.reply || "Hmm, I have nothing for that.", at: Date.now() }]);
+    } catch (err) {
+      const msg = err?.response?.data?.error || (err?.response ? `Server error (${err.response.status})` : "Network error. Check your connection.");
+      setHistory((h) => [...h, { role: "ai", content: msg, at: Date.now(), error: true }]);
     } finally {
-      setIsLoading(false);
+      setThinking(false);
       inputRef.current?.focus();
     }
   };
 
-  const toggleDarkMode = () => {
-    const newMode = !isDarkMode;
-    localStorage.setItem("darkMode", newMode.toString());
-    window.location.reload();
+  const clear = async () => {
+    if (!window.confirm("Clear this conversation? Wee will forget it too.")) return;
+    setHistory([]);
+    try {
+      await api.post("/chat/reset");
+    } catch {
+      /* local history is cleared either way */
+    }
   };
 
-  const clearChat = () => {
-    if (window.confirm("Are you sure you want to clear all chat history?")) {
-      setChatHistory([]);
-      localStorage.removeItem(CHAT_STORAGE_KEY);
+  const copy = async (content) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      toast.success("Copied to clipboard");
+    } catch {
+      toast.error("Couldn't copy");
     }
   };
 
   return (
-    <div className={`chatbot-container ${isDarkMode ? "dark-mode" : ""}`}>
-      <div className="chatbot-header">
-        <div className="header-left">
-          <button
-            className="back-button"
-            onClick={() => navigate("/memeFeed")}
-            title="Back to Feed"
-          >
-            <ArrowLeft size={20} />
-          </button>
-          <div className="ai-info">
-            <div className="ai-avatar">
-              <Bot size={24} />
-            </div>
-            <div className="ai-details">
-              <h3>AI Assistant</h3>
-              <span className="ai-status">
-                {isLoading ? "Typing..." : "Online"}
-              </span>
-            </div>
-          </div>
+    <div className="convo">
+      <header className="convo-header glass">
+        <button className="icon-btn convo-back" onClick={onBack} aria-label="Back">
+          <ArrowLeft size={20} />
+        </button>
+        <span className="avatar ai-avatar" style={{ "--size": "42px" }}><Bot size={20} /></span>
+        <div className="convo-title">
+          <strong>Wee AI <span className="badge badge-ai"><Sparkles size={10} /> AI</span></strong>
+          <span className={thinking ? "is-typing" : "is-online"}>{thinking ? "thinking…" : "Always here"}</span>
         </div>
-
-        <div className="header-actions">
-          <button
-            className="action-button"
-            onClick={clearChat}
-            title="Clear Chat"
-            disabled={chatHistory.length === 0}
-          >
-            Clear
-          </button>
-          <button
-            className="theme-toggle"
-            onClick={toggleDarkMode}
-            title={isDarkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
-          >
-            {isDarkMode ? "☀️" : "🌙"}
-          </button>
+        <div className="convo-header-actions">
+          {history.length > 0 && (
+            <button className="icon-btn" onClick={clear} title="Clear conversation" aria-label="Clear conversation">
+              <Trash2 size={18} />
+            </button>
+          )}
         </div>
-      </div>
+      </header>
 
-      <div className="chatbot-messages">
-        {chatHistory.length === 0 ? (
-          <div className="welcome-message">
-            <div className="welcome-icon">
-              <Bot size={48} />
-            </div>
-            <h4>Welcome to AI Chat!</h4>
-            <p>I'm here to help you with any questions or conversations.</p>
-            <div className="sample-questions">
-              <div className="sample-title">Try asking me:</div>
-              <button
-                className="sample-question"
-                onClick={() => setMessage("What can you help me with?")}
-              >
-                What can you help me with?
-              </button>
-              <button
-                className="sample-question"
-                onClick={() => setMessage("Tell me a joke")}
-              >
-                Tell me a joke
-              </button>
-              <button
-                className="sample-question"
-                onClick={() => setMessage("How are you today?")}
-              >
-                How are you today?
-              </button>
+      <div className="convo-messages scroll-y">
+        {history.length === 0 ? (
+          <div className="ai-welcome">
+            <div className="chat-welcome-orb"><Bot size={30} /></div>
+            <h2>Hey{user?.firstName ? ` ${user.firstName}` : ""}, I'm Wee 👋</h2>
+            <p className="muted">Your AI buddy for captions, comebacks, meme lore and everything in between.</p>
+            <div className="ai-suggestions">
+              {SUGGESTIONS.map((s) => (
+                <button key={s} className="ai-suggestion" onClick={() => ask(s)}>
+                  <Sparkles size={14} /> {s}
+                </button>
+              ))}
             </div>
           </div>
         ) : (
-          <>
-            {chatHistory.map((msg, idx) => (
-              <div
-                key={idx}
-                className={`message ${
-                  msg.role === "user" ? "user-message" : "ai-message"
-                }`}
-              >
-                <div className="message-avatar">
-                  {msg.role === "user" ? <User size={20} /> : <Bot size={20} />}
+          history.map((m, i) => (
+            <div key={i} className={`msg-row ${m.role === "user" ? "mine" : "theirs"}`}>
+              {m.role === "user" ? (
+                <div className="msg-bubble">
+                  <span className="msg-text">{m.content}</span>
+                  <span className="msg-time">{formatTime(m.at)}</span>
                 </div>
-                <div className="message-content">
-                  <div className="message-header">
-                    <span className="message-sender">
-                      {msg.role === "user" ? "You" : "AI Assistant"}
-                    </span>
-                    <span className="message-time">
-                      {new Date(msg.timestamp).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                    </span>
-                  </div>
-                  <div className="message-text">{msg.content}</div>
-                </div>
-              </div>
-            ))}
-
-            {isLoading && (
-              <div className="message ai-message loading-message">
-                <div className="message-avatar">
-                  <Bot size={20} />
-                </div>
-                <div className="message-content">
-                  <div className="message-header">
-                    <span className="message-sender">AI Assistant</span>
-                  </div>
-                  <div className="message-text">
-                    <div className="typing-indicator">
-                      <div className="typing-dot"></div>
-                      <div className="typing-dot"></div>
-                      <div className="typing-dot"></div>
-                    </div>
+              ) : (
+                <div className={`msg-bubble ai-bubble ${m.error ? "is-error" : ""}`}>
+                  <div className="ai-text"><RichText text={m.content} /></div>
+                  <div className="ai-bubble-footer">
+                    <span className="msg-time">{formatTime(m.at)}</span>
+                    {!m.error && (
+                      <button className="ai-copy" onClick={() => copy(m.content)} aria-label="Copy reply">
+                        <Copy size={13} />
+                      </button>
+                    )}
                   </div>
                 </div>
-              </div>
-            )}
-          </>
-        )}
-        <div ref={messagesEndRef} />
-      </div>
-
-      <div className="chatbot-input-area">
-        <form className="chatbot-input" onSubmit={handleChat}>
-          <div className="input-wrapper">
-            <input
-              ref={inputRef}
-              type="text"
-              placeholder="Type your message..."
-              value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              disabled={isLoading}
-              maxLength={1000}
-            />
-            <div className="input-actions">
-              {message.trim() && (
-                <span className="char-counter">{message.length}/1000</span>
               )}
-              <button
-                type="submit"
-                className="send-button"
-                disabled={!message.trim() || isLoading}
-                title="Send message"
-              >
-                {isLoading ? <Loader size={20} className="spin" /> : <Send size={20} />}
-              </button>
             </div>
+          ))
+        )}
+
+        {thinking && (
+          <div className="msg-row theirs">
+            <div className="msg-bubble msg-typing"><span className="typing-dots"><span /><span /><span /></span></div>
           </div>
-        </form>
-        <div className="input-hint">Press Enter to send • Shift+Enter for new line</div>
+        )}
+        <div ref={endRef} />
       </div>
+
+      <form
+        className="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          ask();
+        }}
+      >
+        <textarea
+          ref={inputRef}
+          className="input composer-input"
+          rows={1}
+          placeholder="Ask Wee anything…"
+          value={text}
+          maxLength={2000}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              ask();
+            }
+          }}
+        />
+        <button className="btn btn-primary composer-send" disabled={!text.trim() || thinking} aria-label="Send">
+          <Send size={18} />
+        </button>
+      </form>
     </div>
   );
 }

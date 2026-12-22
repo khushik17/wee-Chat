@@ -1,0 +1,182 @@
+/* Sign-in / sign-up pages — same palette as the landing page */
+
+/* Fixed + own scroll: stays scrollable even though other pages lock <body> */
+.auth-page {
+  position: fixed;
+  inset: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: #05060a;
+  color: #f3f4f6;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  padding: 5.5rem 1.25rem 3rem;
+}
+
+.auth-aurora {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse 70% 45% at 15% -5%, rgba(0, 255, 170, 0.16), transparent 70%),
+    radial-gradient(ellipse 60% 45% at 55% -10%, rgba(96, 165, 250, 0.22), transparent 70%),
+    radial-gradient(ellipse 55% 45% at 95% 5%, rgba(167, 139, 250, 0.24), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 80% 110%, rgba(236, 72, 153, 0.12), transparent 70%);
+  filter: blur(20px);
+  animation: auth-drift 18s ease-in-out infinite alternate;
+}
+
+@keyframes auth-drift {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(0, -18px, 0) scale(1.03); }
+}
+
+.auth-brand {
+  position: absolute;
+  top: 1.5rem;
+  left: 2rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: #fff;
+  text-decoration: none;
+}
+
+.auth-brand-mark {
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #3b82f6, #8b5cf6 60%, #06b6d4);
+  box-shadow: 0 6px 20px rgba(99, 102, 241, 0.45);
+}
+
+.auth-brand-name {
+  font-family: "Dancing Script", cursive;
+  font-size: 1.7rem;
+  font-weight: 700;
+  background: linear-gradient(to right, #93c5fd, #c4b5fd, #67e8f9);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.auth-layout {
+  position: relative;
+  z-index: 1;
+  max-width: 1080px;
+  min-height: calc(100dvh - 8.5rem);
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 440px);
+  gap: 4rem;
+  align-items: center;
+}
+
+.auth-title {
+  font-size: clamp(2.2rem, 4vw, 3.2rem);
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  margin: 0 0 1rem;
+}
+
+.auth-subtitle {
+  color: #a3acc2;
+  font-size: 1.1rem;
+  line-height: 1.6;
+  max-width: 30rem;
+  margin: 0 0 2.25rem;
+}
+
+.auth-perks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 1.1rem;
+}
+
+.auth-perks li {
+  display: flex;
+  gap: 0.9rem;
+  align-items: flex-start;
+  padding: 1rem 1.1rem;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  max-width: 26rem;
+}
+
+.auth-perk-icon {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  color: #93c5fd;
+  background: rgba(96, 165, 250, 0.12);
+}
+
+.auth-perks strong {
+  display: block;
+  font-size: 0.98rem;
+  margin-bottom: 0.2rem;
+}
+
+.auth-perks p {
+  margin: 0;
+  color: #8b93a7;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.auth-form {
+  display: flex;
+  justify-content: center;
+  animation: auth-rise 0.6s ease-out;
+}
+
+.auth-form .app-status {
+  position: static;
+  background: none;
+  padding: 3rem 0;
+}
+
+@keyframes auth-rise {
+  from { opacity: 0; transform: translateY(24px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (max-width: 900px) {
+  .auth-layout {
+    grid-template-columns: 1fr;
+    gap: 2rem;
+    min-height: auto;
+  }
+
+  .auth-side {
+    text-align: center;
+  }
+
+  .auth-subtitle {
+    margin: 0 auto 0.5rem;
+  }
+
+  .auth-perks {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  .auth-page {
+    padding: 4.75rem 0.75rem 2rem;
+  }
+
+  .auth-brand {
+    left: 1rem;
+    top: 1.1rem;
+  }
+}

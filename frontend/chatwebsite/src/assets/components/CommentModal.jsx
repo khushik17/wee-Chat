@@ -1,115 +1,90 @@
-import React, { useState, useEffect } from "react";
-import axios from "axios";
-import { useAuth, useUser } from "@clerk/clerk-react";
-import "../styles/CommentModal.css";
-import API_URL from "../../config/api";
+import React, { useEffect, useRef, useState } from "react";
+import { useUser } from "@clerk/clerk-react";
+import { MessageCircle, Send } from "lucide-react";
+import { useApi } from "../../lib/useApi";
+import { toast, errorMessage } from "../../lib/toast";
+import { shortAgo } from "../../lib/format";
+import { Avatar, Modal, EmptyState } from "./ui";
 
-export default function CommentModal({ meme, onClose, onComment }) {
-  const [commentText, setCommentText] = useState("");
-  const [comments, setComments] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const { getToken } = useAuth();
+export default function CommentModal({ meme, onClose, onUpdated }) {
+  const api = useApi();
   const { user } = useUser();
+  const [comments, setComments] = useState(meme.comments || []);
+  const [text, setText] = useState("");
+  const [posting, setPosting] = useState(false);
+  const listRef = useRef(null);
+  const inputRef = useRef(null);
 
+  useEffect(() => inputRef.current?.focus(), []);
   useEffect(() => {
-    setComments(meme.comments || []);
-  }, [meme._id]);
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: "smooth" });
+  }, [comments.length]);
 
-  const getAuthConfig = async () => {
-    const token = await getToken();
-    return {
-      headers: { Authorization: `Bearer ${token}` },
-      withCredentials: true,
-    };
-  };
-
-  const handlePost = async () => {
-    if (!commentText.trim()) return;
-
-    setLoading(true);
+  const post = async (e) => {
+    e?.preventDefault();
+    if (!text.trim() || posting) return;
+    setPosting(true);
     try {
-      const config = await getAuthConfig();
-      
-      const res = await axios.post(
-        `${API_URL}/comment`,
-        { 
-          id: meme._id,
-          text: commentText.trim() 
-        },
-        config
-      );
-
-      const updatedComments = res.data.meme?.comments || [];
-      
-      setComments(updatedComments);
-      onComment(updatedComments);
-      setCommentText("");
-      
+      const res = await api.post("/comment", { id: meme._id, text: text.trim() });
+      const updated = res.data.meme?.comments || [];
+      setComments(updated);
+      onUpdated?.(updated);
+      setText("");
     } catch (err) {
-      console.error("Failed to post comment:", err);
-      alert("Failed to post comment. Please try again.");
+      toast.error(errorMessage(err, "Couldn't post your comment."));
     } finally {
-      setLoading(false);
+      setPosting(false);
     }
   };
 
   return (
-    <div className="comment-modal-overlay" onClick={onClose}>
-      <div
-        className="comment-modal-container"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="comment-modal-left">
-          <img src={meme.imageUrl} alt={meme.title} />
+    <Modal title="Comments" icon={<MessageCircle size={18} className="faint" />} onClose={onClose} width={880} className="comment-modal">
+      <div className="comment-layout">
+        <div className="comment-media">
+          <img src={meme.imageUrl} alt={meme.title || "Meme"} />
         </div>
 
-        <div className="comment-modal-right">
-          <h3 style={{ color: "#000" }}>{meme.title}</h3>
+        <div className="comment-panel">
+          {meme.title && <p className="comment-meme-title">{meme.title}</p>}
 
-          <div className="comment-modal-list">
+          <div className="comment-list scroll-y" ref={listRef}>
             {comments.length === 0 ? (
-              <p style={{ color: "#666", padding: "20px", textAlign: "center" }}>
-                No comments yet. Be the first to comment! 💬
-              </p>
+              <EmptyState emoji="💬" title="No comments yet" text="Be the first to drop a take." />
             ) : (
-              comments.map((c, i) => (
-                <div
-                  key={c._id || i}
-                  className="comment-modal-item"
-                  style={{ color: "#000" }}
-                >
-                  <strong>
-                    {c.username || c.user?.username || "User"}:
-                  </strong>{" "}
-                  {c.text}
-                </div>
-              ))
+              comments.map((c, i) => {
+                const mine = c.user === user?.id;
+                return (
+                  <div key={c._id || i} className="comment-item">
+                    <Avatar name={c.username || "User"} size={32} />
+                    <div className="comment-bubble">
+                      <div className="comment-meta">
+                        <strong>{mine ? "You" : c.username || "User"}</strong>
+                        {c.createdAt && <span className="faint">{shortAgo(c.createdAt)}</span>}
+                      </div>
+                      <p>{c.text}</p>
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
 
-          <div className="comment-modal-input">
+          <form className="comment-form" onSubmit={post}>
             <input
-              type="text"
-              placeholder="Add a comment..."
-              value={commentText}
-              onChange={(e) => setCommentText(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && !loading && handlePost()}
-              disabled={loading}
-              style={{ color: "#000" }}
+              ref={inputRef}
+              className="input"
+              placeholder="Add a comment…"
+              value={text}
+              maxLength={500}
+              onChange={(e) => setText(e.target.value)}
+              disabled={posting}
             />
-            <button 
-              onClick={handlePost} 
-              disabled={loading || !commentText.trim()}
-            >
-              {loading ? "Posting..." : "Post"}
+            <button className="btn btn-primary" disabled={!text.trim() || posting}>
+              {posting ? <span className="spinner" style={{ "--size": "16px" }} /> : <Send size={16} />}
             </button>
-          </div>
-
-          <button className="comment-modal-close" onClick={onClose}>
-            Close
-          </button>
+          </form>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

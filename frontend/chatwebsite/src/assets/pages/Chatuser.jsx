@@ -1,377 +1,346 @@
-import React, { useEffect, useState, useRef } from "react";
-import { useAuth } from "@clerk/clerk-react";
-import axios from "axios";
-import io from "socket.io-client";
-import { Send, Phone, Video, MoreVertical, Sun, Moon, ArrowLeft } from "lucide-react";
-import "../styles/Chatuser.css";
-import API_URL from "../../config/api";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useUser } from "@clerk/clerk-react";
+import { Link } from "react-router-dom";
+import { ArrowLeft, Send, Wand2, Flame, HeartHandshake } from "lucide-react";
+import socket, { emitWithAck } from "../../socket";
+import { useApi } from "../../lib/useApi";
+import { sendMeme } from "../../lib/sendMeme";
+import { toast, errorMessage } from "../../lib/toast";
+import { formatTime } from "../../lib/format";
+import { Avatar, EmptyState } from "../components/ui";
+import GenieModal from "../components/GenieModal";
+import HumorMatchModal from "../components/HumorMatchModal";
 
-const socket = io(API_URL);
+const dayLabel = (d) => {
+  const date = new Date(d);
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 86400000);
+  if (date.toDateString() === today.toDateString()) return "Today";
+  if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return date.toLocaleDateString([], { weekday: "long", day: "numeric", month: "short" });
+};
 
-export default function ChatUser({ receiverId, receiverUsername, receiverProfilePic, isDarkMode: parentDarkMode, onBack }) {
-  const [message, setMessage] = useState("");
+// One-on-one conversation with a friend.
+export default function ChatUser({ friend, online, initialStreak = 0, onBack, onActivity }) {
+  const api = useApi();
+  const { user } = useUser();
+  const me = user?.id;
+
   const [messages, setMessages] = useState([]);
-  const [onlineUsers, setOnlineUsers] = useState([]);
-  const [typing, setTyping] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [isDarkMode, setIsDarkMode] = useState(false);
+  const [text, setText] = useState("");
+  const [typing, setTyping] = useState(false);
+  const [streak, setStreak] = useState(initialStreak);
+  const [match, setMatch] = useState(null);
+  const [showMatch, setShowMatch] = useState(false);
+  const [showGenie, setShowGenie] = useState(false);
+  const [relation, setRelation] = useState(null); // null = checking; only "friends" can send
+  const [relBusy, setRelBusy] = useState(false);
 
-  const messagesEndRef = useRef(null);
+  const endRef = useRef(null);
   const inputRef = useRef(null);
+  const typingTimer = useRef(null);
+  const lastTypingSent = useRef(0);
 
-  const { userId, getToken, user } = useAuth();
-
+  // History + streak
   useEffect(() => {
-    setIsDarkMode(parentDarkMode);
-  }, [parentDarkMode]);
-
-  const toggleDarkMode = () => {
-    const newMode = !isDarkMode;
-    setIsDarkMode(newMode);
-    localStorage.setItem("darkMode", newMode.toString());
-    document.body.classList.toggle("dark-mode", newMode);
-  };
-
-  const getInitials = (name) => {
-    if (!name) return "U";
-    const words = name.trim().split(" ");
-    if (words.length >= 2) {
-      return (words[0][0] + words[1][0]).toUpperCase();
-    }
-    return name.substring(0, 1).toUpperCase();
-  };
-
-  useEffect(() => {
-    if (!userId || !receiverId) return;
-
-    const fetchMessages = async () => {
-      try {
-        setLoading(true);
-        const token = await getToken();
-        
-        const response = await axios.get(`${API_URL}/getmessages`, {
-          params: { with: receiverId },
-          headers: { Authorization: `Bearer ${token}` },
-        });
-
-        setMessages(response.data.messages || []);
-      } catch (err) {
-        console.error("Failed to fetch messages:", err);
-        setMessages([]);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchMessages();
+    let cancelled = false;
+    setLoading(true);
+    api
+      .get("/getmessages", { params: { with: friend.userId } })
+      .then((res) => {
+        if (cancelled) return;
+        setMessages(res.data.messages || []);
+        if (typeof res.data.streak === "number") setStreak(res.data.streak);
+      })
+      .catch((err) => !cancelled && toast.error(errorMessage(err, "Couldn't load messages.")))
+      .finally(() => !cancelled && setLoading(false));
     inputRef.current?.focus();
-  }, [receiverId, userId, getToken]);
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, typing]);
-
-  useEffect(() => {
-    if (!userId || !receiverId) return;
-
-    socket.emit("join", { userId });
-
-    socket.on("receive_message", (data) => {
-      if (data.senderId === receiverId) {
-        setMessages((prev) => [...prev, {
-          sender: data.senderId,
-          username: receiverUsername,
-          text: data.content,
-          type: "text",
-          timeStamp: data.timeStamp
-        }]);
-      }
-    });
-
-    socket.on("receive_meme", (data) => {
-      if (data.senderId === receiverId) {
-        setMessages((prev) => [...prev, {
-          sender: data.senderId,
-          username: receiverUsername,
-          meme: data.meme,
-          type: "meme",
-          timeStamp: data.timeStamp
-        }]);
-      }
-    });
-
-    socket.on("typing", () => {
-      setTyping(true);
-      setTimeout(() => setTyping(false), 3000);
-    });
-
-    socket.on("online_users", (onlineUserIds) => {
-      setOnlineUsers(onlineUserIds);
-    });
-
     return () => {
-      socket.off("receive_message");
-      socket.off("receive_meme");
-      socket.off("typing");
-      socket.off("online_users");
+      cancelled = true;
     };
-  }, [receiverId, userId, receiverUsername]);
+  }, [api, friend.userId]);
 
-  const sendMessage = () => {
-    if (!message.trim() || !userId || !receiverId) return;
-
-    const data = {
-      senderId: userId,
-      receiverId,
-      message: message.trim(),
+  // Friendship gate: messages and memes only flow between friends.
+  useEffect(() => {
+    let cancelled = false;
+    setRelation(null);
+    api
+      .get(`/users/${friend.userId}`)
+      .then((res) => !cancelled && setRelation(res.data?.relation || "none"))
+      .catch(() => !cancelled && setRelation("friends")); // don't lock the UI on a network blip; the server still checks
+    const onFriendEvent = (evt) => {
+      if (evt?.user?.clerkId !== friend.userId) return;
+      setRelation(evt.type === "accepted" ? "friends" : "incoming");
+      if (evt.type === "accepted") toast.success(`${friend.username} accepted, you can chat now 🎉`);
     };
+    socket.on("friend_event", onFriendEvent);
+    return () => {
+      cancelled = true;
+      socket.off("friend_event", onFriendEvent);
+    };
+  }, [api, friend.userId, friend.username]);
 
-    socket.emit("send_message", data);
-    
-    setMessages((prev) => [...prev, {
-      sender: userId,
-      username: "You",
-      text: message.trim(),
-      type: "text",
-      timeStamp: new Date()
-    }]);
-    
-    setMessage("");
+  const relationAction = async (action) => {
+    setRelBusy(true);
+    try {
+      const res = await api.post(`/friends/${action}`, { id: friend.userId });
+      setRelation(res.data?.relation || "none");
+      window.dispatchEvent(new Event("wee-friends-changed"));
+    } catch (err) {
+      toast.error(errorMessage(err, "Couldn't update the request."));
+    } finally {
+      setRelBusy(false);
+    }
   };
 
-  const handleTyping = () => {
-    if (!receiverId || !userId) return;
-    socket.emit("typing", { receiverId });
+  // Humor match
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get("/humor-match", { params: { with: friend.userId } })
+      .then((res) => !cancelled && setMatch(res.data))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [api, friend.userId]);
+
+  // Live events for this conversation only
+  useEffect(() => {
+    const onMessage = (d) => {
+      if (d?.senderId !== friend.userId) return;
+      setTyping(false);
+      setMessages((prev) => [...prev, { sender: d.senderId, text: d.content, type: "text", timeStamp: d.timeStamp }]);
+    };
+    const onMeme = (d) => {
+      if (d?.senderId !== friend.userId) return;
+      setMessages((prev) => [...prev, { sender: d.senderId, meme: d.meme, type: "meme", timeStamp: d.timeStamp }]);
+    };
+    const onTyping = (d) => {
+      if (d?.senderId !== friend.userId) return;
+      setTyping(true);
+      clearTimeout(typingTimer.current);
+      typingTimer.current = setTimeout(() => setTyping(false), 3000);
+    };
+    socket.on("receive_message", onMessage);
+    socket.on("receive_meme", onMeme);
+    socket.on("typing", onTyping);
+    return () => {
+      clearTimeout(typingTimer.current);
+      socket.off("receive_message", onMessage);
+      socket.off("receive_meme", onMeme);
+      socket.off("typing", onTyping);
+    };
+  }, [friend.userId]);
+
+  useLayoutEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: loading ? "auto" : "smooth", block: "end" });
+  }, [messages.length, typing, loading]);
+
+  const autosize = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
   };
 
-  const handleKeyPress = (e) => {
+  // Optimistic: show the message at once, then confirm with the server's ack. If it wasn't
+  // stored (offline, error), remove it again and put the text back so nothing is silently lost.
+  const sendText = async () => {
+    const content = text.trim();
+    if (!content || !me) return;
+    const now = new Date();
+    const localId = `local-${now.getTime()}`;
+    setMessages((prev) => [...prev, { localId, sender: me, text: content, type: "text", timeStamp: now }]);
+    setText("");
+    requestAnimationFrame(autosize);
+    try {
+      await emitWithAck("send_message", { receiverId: friend.userId, message: content });
+      onActivity?.(friend.userId, content, now);
+    } catch (err) {
+      setMessages((prev) => prev.filter((m) => m.localId !== localId));
+      setText((cur) => cur || content);
+      requestAnimationFrame(autosize);
+      toast.error(errorMessage(err, "Message not sent."));
+    }
+  };
+
+  const onKeyDown = (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendMessage();
-    } else {
-      handleTyping();
+      sendText();
     }
   };
 
-  const formatTime = (timestamp) => {
-    if (!timestamp) return "";
-    return new Date(timestamp).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  // "typing…" for the other person, throttled to one event every 1.5s. Sent from onChange (not
+  // keydown) so it also works with mobile keyboards, paste and dictation.
+  const signalTyping = () => {
+    if (Date.now() - lastTypingSent.current > 1500) {
+      lastTypingSent.current = Date.now();
+      socket.emit("typing", { receiverId: friend.userId });
+    }
   };
 
-  const isOnline = receiverId && onlineUsers.includes(receiverId.toString());
+  const sendGenieMeme = async (meme) => {
+    setShowGenie(false);
+    try {
+      await sendMeme(api, friend.userId, meme);
+      const now = new Date();
+      setMessages((prev) => [...prev, { sender: me, meme, type: "meme", timeStamp: now }]);
+      onActivity?.(friend.userId, "📷 Sent a meme", now);
+    } catch (err) {
+      toast.error(errorMessage(err, "Couldn't send the meme."));
+    }
+  };
 
-  if (!receiverId) {
-    return (
-      <div className={`chatuser-container ${isDarkMode ? "dark-mode" : ""}`}>
-        <div className="empty-chat">
-          <div className="empty-icon">👥</div>
-          <h4>Select a friend to chat</h4>
-          <p>Choose someone from your friends list to start chatting</p>
-        </div>
-      </div>
-    );
-  }
+  const status = typing ? "typing…" : online ? "Active now" : "Offline";
 
   return (
-    <div className={`chatuser-container ${isDarkMode ? "dark-mode" : ""}`}>
-      <div className="chatuser-header">
-        <div className="friend-info">
-          <button 
-            className="back-arrow-btn" 
-            onClick={onBack}
-            title="Back to chats"
-          >
-            <ArrowLeft size={24} />
-          </button>
-          <div className="friend-avatar">
-            <div className="avatar-circle">
-              <span>{getInitials(receiverUsername)}</span>
-            </div>
-            <div className={`status-indicator ${isOnline ? 'online' : 'offline'}`}></div>
+    <div className="convo">
+      <header className="convo-header glass">
+        <button className="icon-btn convo-back" onClick={onBack} aria-label="Back">
+          <ArrowLeft size={20} />
+        </button>
+        <Link to={`/u/${friend.userId}`} className="convo-profile-link" title={`View ${friend.username}'s profile`}>
+          <Avatar name={friend.username} src={friend.profilePicture} size={42} online={online} />
+          <div className="convo-title">
+            <strong>{friend.username}</strong>
+            <span className={typing ? "is-typing" : online ? "is-online" : ""}>{status}</span>
           </div>
-          <div className="friend-details">
-            <h3 className="friend-name">{receiverUsername}</h3>
-            <p className={`friend-status ${isOnline ? 'status-online' : 'status-offline'}`}>
-              {isOnline ? 'Active now' : 'Offline'}
-            </p>
-          </div>
-        </div>
-        <div className="header-actions">
-          <button 
-            className="action-btn theme-btn" 
-            onClick={toggleDarkMode}
-            title={isDarkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
+        </Link>
+        <div className="convo-header-actions">
+          <button
+            type="button"
+            className="badge badge-streak convo-streak"
+            title="What's a streak?"
+            onClick={() =>
+              toast(
+                streak > 0
+                  ? `🔥 ${streak}-day streak: you and ${friend.username} have both sent something ${streak} day${streak === 1 ? "" : "s"} in a row. Both of you send a message or meme today to keep it alive!`
+                  : `No streak yet. When you and ${friend.username} both send a message or meme on the same day, a 🔥 streak starts and grows every day you both keep it up.`,
+                "info",
+                { duration: 7000 }
+              )
+            }
           >
-            {isDarkMode ? <Sun size={20} /> : <Moon size={20} />}
+            <Flame size={13} /> {streak > 0 ? `${streak}-day streak` : "Start a streak"}
           </button>
-          <button className="action-btn" title="Voice call">
-            <Phone size={20} />
-          </button>
-          <button className="action-btn" title="Video call">
-            <Video size={20} />
-          </button>
-          <button className="action-btn" title="More options">
-            <MoreVertical size={20} />
+          <button className="match-pill" onClick={() => setShowMatch(true)} title="Humor Match">
+            <HeartHandshake size={15} />
+            {match?.score != null ? `${match.score}% match` : "Humor Match"}
           </button>
         </div>
-      </div>
+      </header>
 
-      <div className="messages-container">
-        <div className="messages-wrapper">
-          {loading ? (
-            <div className="loading-messages">
-              <div className="loader-spinner"></div>
-              <p>Loading messages...</p>
-            </div>
-          ) : messages.length === 0 ? (
-            <div className="empty-chat">
-              <div className="empty-icon">💬</div>
-              <h4>Start your conversation</h4>
-              <p>Send a message to begin chatting with {receiverUsername}</p>
-            </div>
-          ) : (
-            messages.map((msg, index) => {
-              const isYou = 
-                msg.sender === userId || 
-                String(msg.sender) === String(userId) ||
-                msg.username === "You";
-              
-              const showTime =
-                index === 0 ||
-                new Date(msg.timeStamp).getTime() -
-                  new Date(messages[index - 1]?.timeStamp).getTime() >
-                  300000;
-
-              return (
-                <div key={index} className="message-group">
-                  {showTime && (
-                    <div className="time-separator">
-                      <span>{formatTime(msg.timeStamp)}</span>
-                    </div>
-                  )}
-                  
-                  {msg.type === "meme" && msg.meme ? (
-                    <div className={`message-row ${isYou ? "sent" : "received"}`}>
-                      {!isYou && (
-                        <div className="message-avatar">
-                          <span>{getInitials(receiverUsername)}</span>
-                        </div>
-                      )}
-                      <div className="message-bubble meme-message">
-                        <div className="message-content">
-                          <img 
-                            src={msg.meme.imageurl || msg.meme.imageUrl} 
-                            alt={msg.meme.title || "Meme"} 
-                            className="meme-image"
-                          />
-                          {msg.meme.title && (
-                            <p className="meme-title">{msg.meme.title}</p>
-                          )}
-                        </div>
-                        <div className="message-meta">
-                          <span className="message-time">
-                            {formatTime(msg.timeStamp)}
-                          </span>
-                          {isYou && <span className="message-status">✓✓</span>}
-                        </div>
-                      </div>
-                      {isYou && (
-                        <div className="message-avatar sent">
-                          <span>{getInitials(user?.username || user?.firstName || "You")}</span>
-                        </div>
-                      )}
+      <div className="convo-messages scroll-y">
+        {loading ? (
+          <div className="convo-loading"><span className="spinner" /></div>
+        ) : messages.length === 0 ? (
+          <EmptyState emoji="👋" title={`Say hi to ${friend.username}`} text="Send a message, or tap the ✨ wand to send the perfect meme.">
+            <button className="btn btn-secondary" onClick={() => setShowGenie(true)}><Wand2 size={16} /> Open Meme Genie</button>
+          </EmptyState>
+        ) : (
+          messages.map((m, i) => {
+            const mine = m.sender === me;
+            const prev = messages[i - 1];
+            const newDay = !prev || new Date(prev.timeStamp).toDateString() !== new Date(m.timeStamp).toDateString();
+            const grouped = !newDay && prev && prev.sender === m.sender;
+            return (
+              <React.Fragment key={i}>
+                {newDay && <div className="day-sep"><span>{dayLabel(m.timeStamp)}</span></div>}
+                <div className={`msg-row ${mine ? "mine" : "theirs"} ${grouped ? "grouped" : ""}`}>
+                  {m.type === "meme" && m.meme ? (
+                    <div className="msg-meme">
+                      <img src={m.meme.imageUrl || m.meme.imageurl} alt={m.meme.title || "Meme"} loading="lazy" />
+                      {m.meme.title && <p>{m.meme.title}</p>}
+                      <span className="msg-time">{formatTime(m.timeStamp)}</span>
                     </div>
                   ) : (
-                    <div className={`message-row ${isYou ? "sent" : "received"}`}>
-                      {!isYou && (
-                        <div className="message-avatar">
-                          <span>{getInitials(receiverUsername)}</span>
-                        </div>
-                      )}
-                      <div className="message-bubble text-message">
-                        <div className="message-content">
-                          <div className="message-text-wrapper">
-                            {msg.text}
-                          </div>
-                        </div>
-                        <div className="message-meta">
-                          <span className="message-time">
-                            {formatTime(msg.timeStamp)}
-                          </span>
-                          {isYou && <span className="message-status">✓✓</span>}
-                        </div>
-                      </div>
-                      {isYou && (
-                        <div className="message-avatar sent">
-                          <span>{getInitials(user?.username || user?.firstName || "You")}</span>
-                        </div>
-                      )}
+                    <div className="msg-bubble">
+                      <span className="msg-text">{m.text}</span>
+                      <span className="msg-time">{formatTime(m.timeStamp)}</span>
                     </div>
                   )}
                 </div>
-              );
-            })
-          )}
+              </React.Fragment>
+            );
+          })
+        )}
 
-          {typing && (
-            <div className="message-row received">
-              <div className="message-avatar">
-                <span>{getInitials(receiverUsername)}</span>
-              </div>
-              <div className="message-bubble typing-bubble">
-                <div className="message-content">
-                  <div className="typing-indicator">
-                    <span>{receiverUsername} is typing</span>
-                    <div className="typing-dots">
-                      <div className="typing-dot"></div>
-                      <div className="typing-dot"></div>
-                      <div className="typing-dot"></div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-          <div ref={messagesEndRef} />
-        </div>
-      </div>
-
-      <div className="input-area">
-        <div className="input-container">
-          <div className="message-input-wrapper">
-            <textarea
-              ref={inputRef}
-              className="message-input"
-              value={message}
-              onChange={(e) => setMessage(e.target.value)}
-              onKeyDown={handleKeyPress}
-              placeholder="Type a message..."
-              rows="1"
-              maxLength={1000}
-            />
-            <div className="input-actions">
-              {message.trim() && (
-                <span className="char-count">{message.length}/1000</span>
-              )}
-              <button
-                className="send-btn"
-                onClick={sendMessage}
-                disabled={!message.trim()}
-                title="Send message"
-              >
-                <Send size={20} />
-              </button>
-            </div>
+        {typing && (
+          <div className="msg-row theirs">
+            <div className="msg-bubble msg-typing"><span className="typing-dots"><span /><span /><span /></span></div>
           </div>
-        </div>
-        <div className="input-hint">
-          Press Enter to send • Shift+Enter for new line
-        </div>
+        )}
+        <div ref={endRef} />
       </div>
+
+      {relation && relation !== "friends" ? (
+        <div className="composer composer-locked" role="note">
+          <span className="composer-lock-text">
+            🔒{" "}
+            {relation === "requested"
+              ? `Request sent. You can chat with ${friend.username} once they accept.`
+              : relation === "incoming"
+                ? `${friend.username} wants to be friends. Accept to start chatting.`
+                : `Only friends can chat and share memes. Add ${friend.username} first.`}
+          </span>
+          {relation === "requested" ? (
+            <button className="btn btn-secondary btn-sm" disabled={relBusy} onClick={() => relationAction("cancel")}>
+              Cancel request
+            </button>
+          ) : relation === "incoming" ? (
+            <button className="btn btn-primary btn-sm" disabled={relBusy} onClick={() => relationAction("accept")}>
+              Accept
+            </button>
+          ) : (
+            <button className="btn btn-primary btn-sm" disabled={relBusy} onClick={() => relationAction("request")}>
+              Add friend
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="composer">
+          <button className="icon-btn composer-genie" onClick={() => setShowGenie(true)} title="Meme Genie: find a meme for the moment">
+            <Wand2 size={20} />
+          </button>
+          <textarea
+            ref={inputRef}
+            className="input composer-input"
+            rows={1}
+            placeholder={`Message ${friend.username}…`}
+            value={text}
+            maxLength={1000}
+            onChange={(e) => {
+              setText(e.target.value);
+              autosize();
+              if (e.target.value.trim()) signalTyping();
+            }}
+            onKeyDown={onKeyDown}
+          />
+          <button className="btn btn-primary composer-send" onClick={sendText} disabled={!text.trim()} aria-label="Send">
+            <Send size={18} />
+          </button>
+        </div>
+      )}
+
+      {showGenie && (
+        <GenieModal
+          onClose={() => setShowGenie(false)}
+          onPick={sendGenieMeme}
+          pickLabel={`Send`}
+          subtitle={`Describe the moment and the genie finds a meme to send ${friend.username}.`}
+        />
+      )}
+      {showMatch && (
+        <HumorMatchModal
+          friend={friend}
+          match={match}
+          me={{ name: user?.username || user?.fullName || "You", image: user?.imageUrl }}
+          onClose={() => setShowMatch(false)}
+        />
+      )}
     </div>
   );
 }

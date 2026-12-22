@@ -1,460 +1,328 @@
-import { useNavigate } from "react-router-dom";
-import "../styles/Chat.css";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
+import { Search, Bot, MessageCircle, Wand2, Sparkles, Flame, UserPlus, UserCheck, Clock } from "lucide-react";
+import AppShell from "../components/AppShell";
 import ChatUser from "./Chatuser";
-import ChatbotPage from "./Chatbot";
-import { AiOutlineArrowLeft } from "react-icons/ai";
-import React, { useEffect, useState } from "react";
-import axios from "axios";
-import { useAuth, useUser } from "@clerk/clerk-react";
-import API_URL from "../../config/api";
+import Chatbot from "./Chatbot";
+import { Avatar, EmptyState } from "../components/ui";
+import socket from "../../socket";
+import { useApi } from "../../lib/useApi";
+import { shortAgo } from "../../lib/format";
+import { toast, errorMessage } from "../../lib/toast";
+import "../../styles/chat.css";
 
-export default function ChatLanding() {
+const ACTIVE_KEY = "wee-active-chat";
+
+function loadActive() {
+  try {
+    return JSON.parse(localStorage.getItem(ACTIVE_KEY)) || null;
+  } catch {
+    return null;
+  }
+}
+
+export default function ChatPage() {
+  const api = useApi();
+  const location = useLocation();
   const navigate = useNavigate();
-  const { getToken, isSignedIn } = useAuth();
-  const { user } = useUser();
+  const isBotRoute = location.pathname === "/chat/bot";
 
-  const [profilePic, setProfilePic] = useState("");
-  const [username, setUsername] = useState("");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState([]);
-  const [recentChats, setRecentChats] = useState([]);
-  const [selectedUser, setSelectedUser] = useState(null);
-  const [showChatbot, setShowChatbot] = useState(false);
-  const [isDarkMode, setIsDarkMode] = useState(false);
-
-  const getInitials = (name) => {
-    if (!name) return "U";
-    const words = name.trim().split(" ");
-    if (words.length >= 2) {
-      return (words[0][0] + words[1][0]).toUpperCase();
+  const [recent, setRecent] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState([]);
+  const [searching, setSearching] = useState(false);
+  const [online, setOnline] = useState([]);
+  const [active, setActive] = useState(() => {
+    const incoming = location.state?.openUser;
+    if (incoming?.clerkId) {
+      return { type: "user", user: { userId: incoming.clerkId, username: incoming.username, profilePicture: incoming.profilePicture } };
     }
-    return name.substring(0, 1).toUpperCase();
-  };
+    if (isBotRoute) return { type: "ai" };
+    // On phones the open conversation covers the whole screen, so tapping "Chats" must land on the
+    // list of friends' chats, not on whatever was open last (often the AI chat). Desktop shows both.
+    return window.matchMedia("(min-width: 900px)").matches ? loadActive() : null;
+  });
+
+  // "Message" buttons elsewhere (profile, friends, stories) navigate here with state.openUser.
+  useEffect(() => {
+    const incoming = location.state?.openUser;
+    if (!incoming?.clerkId) return;
+    setActive({ type: "user", user: { userId: incoming.clerkId, username: incoming.username, profilePicture: incoming.profilePicture } });
+    navigate(location.pathname, { replace: true, state: null }); // don't reopen on refresh/back
+  }, [location.state, location.pathname, navigate]);
+
+  // Sidebar "AI Buddy" link → open the AI conversation.
+  useEffect(() => {
+    if (isBotRoute) setActive({ type: "ai" });
+  }, [isBotRoute]);
 
   useEffect(() => {
-    const originalStyle = {
-      overflow: document.body.style.overflow,
-      position: document.body.style.position,
-      width: document.body.style.width,
-      height: document.body.style.height,
-    };
+    if (active) localStorage.setItem(ACTIVE_KEY, JSON.stringify(active));
+    else localStorage.removeItem(ACTIVE_KEY);
+  }, [active]);
 
-    document.body.style.overflow = 'hidden';
-    document.body.style.position = 'fixed';
-    document.body.style.width = '100%';
-    document.body.style.height = '100%';
+  const fetchRecent = useCallback(async () => {
+    try {
+      const res = await api.get("/recent-chats");
+      setRecent(res.data.recent || []);
+    } catch (err) {
+      console.error("Failed to fetch recent chats", err);
+    } finally {
+      setLoading(false);
+    }
+  }, [api]);
 
+  useEffect(() => {
+    fetchRecent();
+  }, [fetchRecent]);
+
+  // Online presence
+  useEffect(() => {
+    const onOnline = (ids) => setOnline(Array.isArray(ids) ? ids : []);
+    socket.on("online_users", onOnline);
+    socket.emit("get_online_users");
+    return () => socket.off("online_users", onOnline);
+  }, []);
+
+  // Keep the list live: bump the conversation to the top with the new preview.
+  const bump = useCallback(
+    (friendId, preview, at = new Date()) => {
+      setRecent((prev) => {
+        const idx = prev.findIndex((c) => c.userId === friendId);
+        if (idx === -1) {
+          fetchRecent();
+          return prev;
+        }
+        const item = { ...prev[idx], messages: [{ content: preview, timeStamp: at }], lastAt: at };
+        return [item, ...prev.slice(0, idx), ...prev.slice(idx + 1)];
+      });
+    },
+    [fetchRecent]
+  );
+
+  useEffect(() => {
+    const onMessage = (d) => d?.senderId && bump(d.senderId, d.content, d.timeStamp);
+    const onMeme = (d) => d?.senderId && bump(d.senderId, "📷 Sent a meme", d.timeStamp);
+    socket.on("receive_message", onMessage);
+    socket.on("receive_meme", onMeme);
     return () => {
-      document.body.style.overflow = originalStyle.overflow;
-      document.body.style.position = originalStyle.position;
-      document.body.style.width = originalStyle.width;
-      document.body.style.height = originalStyle.height;
+      socket.off("receive_message", onMessage);
+      socket.off("receive_meme", onMeme);
     };
-  }, []);
+  }, [bump]);
 
+  // User search
   useEffect(() => {
-    if (!isSignedIn) {
-      navigate("/login");
+    if (!query.trim()) {
+      setResults([]);
+      return;
     }
-  }, [isSignedIn, navigate]);
-
-  useEffect(() => {
-    const storedUser = localStorage.getItem("selectedUser");
-    const aiMode = localStorage.getItem("showChatbot");
-    const darkMode = localStorage.getItem("darkMode") === "true";
-
-    if (storedUser) setSelectedUser(JSON.parse(storedUser));
-    else if (aiMode === "true") setShowChatbot(true);
-
-    setIsDarkMode(darkMode);
-  }, []);
-
-  useEffect(() => {
-    const fetchProfile = async () => {
+    setSearching(true);
+    const t = setTimeout(async () => {
       try {
-        const token = await getToken();
-        if (!token) return;
-
-        const res = await axios.get(`${API_URL}/profile`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-
-        setProfilePic(res.data.user.profilePicture);
-        setUsername(res.data.user.username);
-      } catch (err) {
-        console.error("Failed to fetch profile", err);
+        const res = await api.get("/chat-search", { params: { q: query.trim() } });
+        setResults(res.data.users || []);
+      } catch {
+        setResults([]);
+      } finally {
+        setSearching(false);
       }
-    };
+    }, 280);
+    return () => clearTimeout(t);
+  }, [query, api]);
 
-    if (isSignedIn) fetchProfile();
-  }, [isSignedIn, getToken]);
-
-  useEffect(() => {
-    const fetchRecentChats = async () => {
-      try {
-        const token = await getToken();
-        if (!token) return;
-
-        const response = await axios.get(`${API_URL}/recent-chats`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-
-        setRecentChats(response.data.recent || []);
-      } catch (err) {
-        console.error("Failed to fetch recent chats", err);
-      }
-    };
-
-    if (isSignedIn) fetchRecentChats();
-  }, [isSignedIn, getToken]);
-
-  useEffect(() => {
-    const fetchSearchResults = async () => {
-      if (!searchQuery.trim()) {
-        setSearchResults([]);
-        return;
-      }
-
-      try {
-        const token = await getToken();
-        if (!token) return;
-
-        const response = await axios.get(`${API_URL}/chat-search`, {
-          params: { q: searchQuery },
-          headers: { Authorization: `Bearer ${token}` },
-        });
-
-        setSearchResults(response.data.users || []);
-      } catch (err) {
-        console.error("Failed to fetch search results", err);
-        setSearchResults([]);
-      }
-    };
-
-    const timeoutId = setTimeout(() => {
-      fetchSearchResults();
-    }, 300);
-
-    return () => clearTimeout(timeoutId);
-  }, [searchQuery, getToken, isSignedIn]);
-
-  const openChatWithUser = (user) => {
-    const normalizedUser = {
-      userId: user.clerkId || user.userId,
-      username: user.username,
-      profilePicture: user.profilePicture,
-      email: user.email,
-    };
-
-    setSelectedUser(normalizedUser);
-    localStorage.setItem("selectedUser", JSON.stringify(normalizedUser));
-    localStorage.removeItem("showChatbot");
-
-    setRecentChats((prevChats) => {
-      const alreadyExists = prevChats.find((chat) => chat.userId === normalizedUser.userId);
-      if (alreadyExists) return prevChats;
-      return [...prevChats, normalizedUser];
-    });
-
-    setShowChatbot(false);
-    setSearchQuery("");
-    setSearchResults([]);
+  const openUser = (u) => {
+    const friend = { userId: u.clerkId || u.userId, username: u.username, profilePicture: u.profilePicture };
+    setActive({ type: "user", user: friend });
+    setQuery("");
+    if (isBotRoute) navigate("/chat", { replace: true });
   };
 
-  const toggleChatbot = () => {
-    const newState = !showChatbot;
-    setShowChatbot(newState);
-    setSelectedUser(null);
-
-    if (newState) {
-      localStorage.setItem("showChatbot", "true");
-      localStorage.removeItem("selectedUser");
-    } else {
-      localStorage.removeItem("showChatbot");
+  // Chatting needs a friendship: search results show Add / Requested / Accept until then.
+  const friendAction = async (u, action) => {
+    try {
+      const res = await api.post(`/friends/${action}`, { id: u.clerkId });
+      const relation = res.data?.relation || (action === "request" ? "requested" : "none");
+      setResults((list) => list.map((x) => (x.clerkId === u.clerkId ? { ...x, relation } : x)));
+      toast.success(
+        relation === "friends" ? `You and ${u.username} are friends now 🎉 Say hi!` : action === "request" ? `Friend request sent to ${u.username} 👋` : "Request cancelled"
+      );
+      window.dispatchEvent(new Event("wee-friends-changed"));
+    } catch (err) {
+      toast.error(errorMessage(err, "Couldn't update the request."));
     }
   };
 
-  const toggleDarkMode = () => {
-    const newMode = !isDarkMode;
-    setIsDarkMode(newMode);
-    localStorage.setItem("darkMode", newMode.toString());
+  const openAI = () => {
+    setActive({ type: "ai" });
+    if (!isBotRoute) navigate("/chat/bot", { replace: true });
   };
 
-  const clearCurrentChat = () => {
-    setSelectedUser(null);
-    setShowChatbot(false);
-    localStorage.removeItem("selectedUser");
-    localStorage.removeItem("showChatbot");
+  const closeActive = () => {
+    setActive(null);
+    if (isBotRoute) navigate("/chat", { replace: true });
   };
 
-  const handleBackToSidebar = () => {
-    setSelectedUser(null);
-    setShowChatbot(false);
-    localStorage.removeItem("selectedUser");
-    localStorage.removeItem("showChatbot");
-  };
+  const activeFriendId = active?.type === "user" ? active.user.userId : null;
+  const activeRecent = useMemo(() => recent.find((c) => c.userId === activeFriendId), [recent, activeFriendId]);
+  const onlineSet = useMemo(() => new Set(online), [online]);
 
   return (
-    <div className={`chat-container ${isDarkMode ? "dark-mode" : ""} ${(selectedUser || showChatbot) ? "chat-active" : ""}`}>
-      {/* LEFT SIDEBAR */}
-      <div className="chat-sidebar">
-        <div className="sidebar-header">
-          <div className="header-top">
-            <div className="user-info-section">
-              <AiOutlineArrowLeft
-                className="back-arrow"
-                style={{ fontSize: "28px", cursor: "pointer" }}
-                onClick={() => {
-                  localStorage.removeItem("selectedUser");
-                  localStorage.removeItem("showChatbot");
-                  navigate("/memeFeed");
-                }}
-                title="Back to Feed"
-              />
-              <div className="current-user-info">
-                {profilePic ? (
-                  <img
-                    src={`${API_URL}${profilePic}`}
-                    alt="Profile"
-                    className="user-avatar"
-                    onError={(e) => {
-                      e.target.style.display = 'none';
-                      e.target.nextSibling.style.display = 'flex';
-                    }}
-                  />
-                ) : null}
-                <div 
-                  className="user-avatar-fallback"
-                  style={{
-                    display: profilePic ? 'none' : 'flex',
-                    width: '40px',
-                    height: '40px',
-                    borderRadius: '50%',
-                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    color: 'white',
-                    fontWeight: '600',
-                    fontSize: '16px'
-                  }}
-                >
-                  {getInitials(username || user?.username)}
-                </div>
-                <div className="user-details">
-                  <div className="username">{username || user?.username || "Loading..."}</div>
-                  <div className="user-status">Active now</div>
-                </div>
-              </div>
-            </div>
-
-            <div className="header-controls">
-              <button
-                className="theme-toggle"
-                onClick={toggleDarkMode}
-                title={isDarkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
-              >
-                {isDarkMode ? "☀️" : "🌙"}
-              </button>
-            </div>
-          </div>
-
-          <div className="search-container">
-            <div className="search-input-wrapper">
-              <div
-                className={`ai-toggle ${showChatbot ? "active" : ""}`}
-                onClick={toggleChatbot}
-                title="Toggle AI Chat"
-              >
-                🤖
-              </div>
+    <AppShell fill>
+      <div className={`chat-layout ${active ? "has-active" : ""}`}>
+        {/* ---------- Conversation list ---------- */}
+        <aside className="chat-list-pane">
+          <div className="chat-list-header">
+            <h1 className="page-title">Chats</h1>
+            <div className="input-with-icon">
+              <Search size={17} />
               <input
-                type="text"
-                placeholder="Chat with AI or Search users..."
-                className="search-input"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                className="input"
+                placeholder="Search people by username…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
               />
-              {(selectedUser || showChatbot) && (
-                <button className="clear-chat" onClick={clearCurrentChat} title="Close current chat">
-                  ✕
-                </button>
-              )}
             </div>
-
-            {searchQuery.trim() && searchResults.length > 0 && (
-              <div className="search-results-dropdown">
-                <div className="search-results-header">
-                  <span>Users ({searchResults.length})</span>
-                </div>
-                {searchResults.map((user) => (
-                  <div
-                    key={user.clerkId || user.userId}
-                    className="search-result-item"
-                    onClick={() => openChatWithUser(user)}
-                  >
-                    {user.profilePicture ? (
-                      <img
-                        src={`${API_URL}${user.profilePicture}`}
-                        alt={user.username}
-                        className="result-avatar"
-                        onError={(e) => {
-                          e.target.style.display = 'none';
-                          e.target.nextSibling.style.display = 'flex';
-                        }}
-                      />
-                    ) : null}
-                    <div 
-                      className="result-avatar-fallback"
-                      style={{
-                        display: user.profilePicture ? 'none' : 'flex',
-                        width: '32px',
-                        height: '32px',
-                        borderRadius: '50%',
-                        background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        color: 'white',
-                        fontWeight: '600',
-                        fontSize: '14px',
-                        flexShrink: 0
-                      }}
-                    >
-                      {getInitials(user.username)}
-                    </div>
-                    <div className="result-info">
-                      <div className="result-username">{user.username}</div>
-                      <div className="result-email">{user.email || "User"}</div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {searchQuery.trim() && searchResults.length === 0 && (
-              <div className="search-results-dropdown">
-                <div className="search-no-results">
-                  <span>No users found</span>
-                </div>
-              </div>
-            )}
           </div>
-        </div>
 
-        <div className="sidebar-content">
-          <div className="recent-chats-section">
-            <h3 className="section-title">Recent Chats</h3>
-            <div className="chats-list">
-              {recentChats.length > 0 ? (
-                recentChats.map((chatUser, index) => {
-                  if (!chatUser.username || chatUser.username.trim() === '') return null;
-                  
-                  return (
-                    <div
-                      key={chatUser.userId || index}
-                      className={`chat-item ${selectedUser?.userId === chatUser.userId ? "active" : ""}`}
-                      onClick={() => openChatWithUser(chatUser)}
-                    >
-                      {chatUser.profilePicture ? (
-                        <img
-                          src={`${API_URL}${chatUser.profilePicture}`}
-                          alt={chatUser.username}
-                          className="chat-avatar"
-                          onError={(e) => {
-                            e.target.style.display = 'none';
-                            e.target.nextSibling.style.display = 'flex';
-                          }}
-                        />
-                      ) : null}
-                      <div 
-                        className="chat-avatar-fallback"
-                        style={{
-                          display: chatUser.profilePicture ? 'none' : 'flex',
-                          width: '36px',
-                          height: '36px',
-                          borderRadius: '50%',
-                          background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          color: 'white',
-                          fontWeight: '600',
-                          fontSize: '14px',
-                          flexShrink: 0
-                        }}
-                      >
-                        {getInitials(chatUser.username)}
-                      </div>
-                      <div className="chat-info">
-                        <div className="chat-username">{chatUser.username}</div>
-                        <div className="chat-preview">
-                          {chatUser.messages?.[chatUser.messages.length - 1]?.content || "Click to chat"}
+          <div className="chat-list scroll-y">
+            {query.trim() ? (
+              <>
+                <p className="chat-list-label">Search results</p>
+                {searching ? (
+                  <div className="chat-list-loading"><span className="spinner" /></div>
+                ) : results.length === 0 ? (
+                  <EmptyState emoji="🔍" title="No one found" text="Usernames are case-insensitive. Try part of the name." />
+                ) : (
+                  results.map((u) =>
+                    u.relation === "friends" ? (
+                      <button key={u.clerkId} className="chat-row" onClick={() => openUser(u)}>
+                        <Avatar name={u.username} src={u.profilePicture} size={46} online={onlineSet.has(u.clerkId)} />
+                        <div className="chat-row-main">
+                          <div className="chat-row-top"><strong>{u.username}</strong></div>
+                          <span className="chat-row-preview">Friends · tap to chat</span>
                         </div>
+                      </button>
+                    ) : (
+                      <div key={u.clerkId} className="chat-row chat-row-locked">
+                        <Link to={`/u/${u.clerkId}`} className="chat-row-link" aria-label={`View ${u.username}'s profile`}>
+                          <Avatar name={u.username} src={u.profilePicture} size={46} />
+                        </Link>
+                        <div className="chat-row-main">
+                          <div className="chat-row-top"><strong>{u.username}</strong></div>
+                          <span className="chat-row-preview">
+                            {u.relation === "requested"
+                              ? "Request sent · chat unlocks when they accept"
+                              : u.relation === "incoming"
+                                ? "Wants to be friends"
+                                : "Add as a friend to chat & share memes"}
+                          </span>
+                        </div>
+                        {u.relation === "requested" ? (
+                          <button className="btn btn-secondary btn-sm" onClick={() => friendAction(u, "cancel")} title="Cancel request">
+                            <Clock size={14} /> Requested
+                          </button>
+                        ) : u.relation === "incoming" ? (
+                          <button className="btn btn-primary btn-sm" onClick={() => friendAction(u, "accept")}>
+                            <UserCheck size={14} /> Accept
+                          </button>
+                        ) : (
+                          <button className="btn btn-primary btn-sm" onClick={() => friendAction(u, "request")}>
+                            <UserPlus size={14} /> Add
+                          </button>
+                        )}
                       </div>
-                      <div className="chat-time">
-                        <div className="online-indicator"></div>
+                    )
+                  )
+                )}
+              </>
+            ) : (
+              <>
+                <button className={`chat-row chat-row-ai ${active?.type === "ai" ? "is-active" : ""}`} onClick={openAI}>
+                  <span className="avatar ai-avatar" style={{ "--size": "46px" }}><Bot size={22} /></span>
+                  <div className="chat-row-main">
+                    <div className="chat-row-top">
+                      <strong>Wee AI</strong>
+                      <span className="badge badge-ai"><Sparkles size={10} /> AI</span>
+                    </div>
+                    <span className="chat-row-preview">Captions, comebacks, answers. Ask anything</span>
+                  </div>
+                </button>
+
+                <p className="chat-list-label">Recent</p>
+
+                {loading ? (
+                  Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="chat-row chat-row-skeleton">
+                      <div className="skeleton" style={{ width: 46, height: 46, borderRadius: "50%" }} />
+                      <div className="chat-row-main">
+                        <div className="skeleton" style={{ height: 12, width: "50%" }} />
+                        <div className="skeleton" style={{ height: 10, width: "80%", marginTop: 8 }} />
                       </div>
                     </div>
-                  );
-                })
-              ) : (
-                <div className="empty-state">
-                  <div className="empty-icon">💬</div>
-                  <p>No recent chats</p>
-                  <small>Search for users to start chatting</small>
-                </div>
-              )}
-            </div>
+                  ))
+                ) : recent.length === 0 ? (
+                  <EmptyState emoji="👋" title="No chats yet" text="Search a username above, or share a meme from the feed to start one." />
+                ) : (
+                  recent.map((c) => {
+                    const last = c.messages?.[c.messages.length - 1];
+                    return (
+                      <button
+                        key={c.userId}
+                        className={`chat-row ${activeFriendId === c.userId ? "is-active" : ""}`}
+                        onClick={() => openUser(c)}
+                      >
+                        <Avatar name={c.username} src={c.profilePicture} size={46} online={onlineSet.has(c.userId)} />
+                        <div className="chat-row-main">
+                          <div className="chat-row-top">
+                            <strong>{c.username}</strong>
+                            {c.streak > 0 && (
+                              <span className="badge badge-streak" title={`${c.streak}-day streak: you have both messaged ${c.streak} days in a row`}>
+                                <Flame size={11} /> {c.streak}d
+                              </span>
+                            )}
+                            <span className="chat-row-time">{shortAgo(last?.timeStamp || c.lastAt)}</span>
+                          </div>
+                          <span className="chat-row-preview">{last?.content || "Say hi 👋"}</span>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </>
+            )}
           </div>
-        </div>
-      </div>
+        </aside>
 
-      {/* RIGHT PANEL */}
-      <div className="chat-main">
-        {!showChatbot && !selectedUser && (
-          <div className="welcome-screen">
-            <div className="welcome-content">
-              <div className="welcome-icon">🗨️</div>
-              <h2>Welcome to Chat</h2>
-              <div className="welcome-options">
-                <div className="welcome-option">
-                  <div className="option-icon">🤖</div>
-                  <div>
-                    <h4>Chat with AI</h4>
-                    <p>Click the robot icon to start an AI conversation</p>
-                  </div>
-                </div>
-                <div className="welcome-option">
-                  <div className="option-icon">🔍</div>
-                  <div>
-                    <h4>Find Users</h4>
-                    <p>Search for users to start a new conversation</p>
-                  </div>
-                </div>
-                <div className="welcome-option">
-                  <div className="option-icon">📱</div>
-                  <div>
-                    <h4>Recent Chats</h4>
-                    <p>Continue your previous conversations</p>
-                  </div>
-                </div>
+        {/* ---------- Active conversation ---------- */}
+        <section className="chat-main-pane">
+          {active?.type === "ai" ? (
+            <Chatbot onBack={closeActive} />
+          ) : active?.type === "user" ? (
+            <ChatUser
+              key={active.user.userId}
+              friend={active.user}
+              online={onlineSet.has(active.user.userId)}
+              initialStreak={activeRecent?.streak || 0}
+              onBack={closeActive}
+              onActivity={bump}
+            />
+          ) : (
+            <div className="chat-welcome">
+              <div className="chat-welcome-orb"><MessageCircle size={30} /></div>
+              <h2>Pick a conversation</h2>
+              <p className="muted">Chat with friends in real time, keep your 🔥 streaks alive, or ask Wee AI anything.</p>
+              <div className="chat-welcome-tips">
+                <div><Wand2 size={16} /> Use <strong>Meme Genie</strong> in any chat to find the perfect reply meme</div>
+                <div><Flame size={16} /> Message each other daily to build a <strong>streak</strong></div>
+                <div><Sparkles size={16} /> Check your <strong>Humor Match</strong> with every friend</div>
               </div>
+              <button className="btn btn-primary" onClick={openAI}><Bot size={16} /> Talk to Wee AI</button>
             </div>
-          </div>
-        )}
-
-        {showChatbot && (
-          <ChatbotPage isDarkMode={isDarkMode} onBack={handleBackToSidebar} />
-        )}
-
-        {selectedUser && (
-          <ChatUser
-            receiverId={selectedUser.userId}
-            receiverUsername={selectedUser.username}
-            receiverProfilePic={selectedUser.profilePicture}
-            isDarkMode={isDarkMode}
-            onBack={handleBackToSidebar}
-          />
-        )}
+          )}
+        </section>
       </div>
-    </div>
+    </AppShell>
   );
 }

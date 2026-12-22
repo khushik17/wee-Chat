@@ -10,6 +10,8 @@
     "node": "18.x"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.24.0",
+    "@clerk/backend": "^2.19.0",
     "@clerk/express": "^1.7.42",
     "@google/generative-ai": "^0.24.1",
     "axios": "^1.10.0",
