@@ -16,6 +16,11 @@ const userSchema = new mongoose.Schema({
     bio: String,
     profilePicture: String,
     likedMemes: [{ type: String }], // ✅ Store meme IDs as strings
+    savedMemes: [{ type: Schema.Types.ObjectId, ref: 'Meme' }], // "Saved" collection, oldest first
+    // Friends graph (all Clerk IDs). Requests are mirrored: A.outgoing has B <=> B.incoming has A.
+    friends: { type: [String], default: [] },
+    incomingRequests: { type: [String], default: [] },
+    outgoingRequests: { type: [String], default: [] },
 }, { timestamps: true });
 
 // ✅ Message Schema - Use String for sender (clerkId)
@@ -42,12 +47,15 @@ const memeSchema = new mongoose.Schema({
     imageUrl: { type: String, required: true, unique: true }, 
     spoiler: Boolean,
     nsfw: Boolean,
+    explanation: String, // cached AI "Explain this meme" answer
+    aiCaption: String, // cached AI description of the image (what it shows + its text), used by Meme Genie
     like: {
       type: [String], // ✅ Array of Clerk IDs
       default: []
     },
     comments: [{
         user: { type: String }, // ✅ Clerk ID
+        username: { type: String }, // author's display name at comment time
         text: String,
         createdAt: {
           type: Date,
